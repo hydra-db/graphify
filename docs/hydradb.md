@@ -68,8 +68,8 @@ are accepted as tool arguments.
 | `search_nodes` | `{"term":"alpha","limit":10}` — case-insensitive substring of label or ID |
 | `neighbors` | `{"node_id":"a"}` — up to `limit` edges in each direction, with both nodes |
 
-Reads default to 20 results, maximum 100. Use the CLI instead of a tool call for
-large files. To verify the database and MCP together against a disposable node,
+Reads default to 20 results, maximum 100. A tool call is limited to 4 MiB; use the
+CLI to publish a larger file. To verify the database and MCP together against a disposable node,
 set `HYDRADB_URL` and `HYDRADB_TOKEN`, then run
 `GRAPHIFY_TEST_HYDRADB=1 python -m pytest tests/test_hydradb.py` from the
 checkout. The test writes a new random project.
@@ -96,6 +96,10 @@ Both run a fresh `graphify update` (AST-only, no LLM) using an isolated Python
 process, temporary output and a 30-minute extraction timeout, then publish the
 generated graph and remove the project's nodes and edges that are no longer in it.
 No database or MCP tokens are passed to the extractor.
+
+The project is updated in place, so reads during an index can mix old and new
+nodes. An index that is interrupted stays mixed until the next one finishes. Only
+one index or publish runs per server process.
 
 `graph_index` returns immediately and works in the background; `graph_status`
 reports `running`, `done` or `failed` with the error. That state lives in memory,

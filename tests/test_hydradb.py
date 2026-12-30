@@ -72,6 +72,9 @@ def test_batches_and_validation(configured, monkeypatch):
     first, second = [call.kwargs["rows"] for call in db._query.call_args_list]
     assert (len(first), len(second)) == (250, 1)
     assert first[0]["run"] == second[0]["run"]
+    db._query.reset_mock()
+    db.publish({"nodes": [{"id": i, "doc": "x" * 300_000} for i in range(3)]})
+    assert [len(call.kwargs["rows"]) for call in db._query.call_args_list] == [1, 1, 1]
     monkeypatch.setenv("HYDRADB_TOKEN", "  ")
     with pytest.raises(ValueError, match="HYDRADB_TOKEN"):
         HydraDB()
@@ -109,6 +112,24 @@ def test_index_limits_workers_and_checks_database_first(configured, monkeypatch,
     env = run.call_args.kwargs["env"]
     assert env["GRAPHIFY_MAX_WORKERS"] == "3"
     assert not {"HYDRADB_TOKEN", "MCP_TOKEN"} & set(env)
+
+
+def test_index_keeps_the_graph_from_other_writers_and_empty_results(
+    configured, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("HYDRADB_SOURCE", str(tmp_path))
+    db = HydraDB()
+    db._query = Mock()
+
+    def publish_meanwhile():
+        with pytest.raises(RuntimeError, match="Another index or publish is running"):
+            db.publish(GRAPH)
+        return {"nodes": []}
+
+    monkeypatch.setattr(db, "_extract", publish_meanwhile)
+    with pytest.raises(ValueError, match="empty"):
+        db.index()
+    assert not any(call.kwargs.keys() & {"rows", "run"} for call in db._query.call_args_list)
 
 
 def test_background_index_reports_failure(configured, monkeypatch, tmp_path):

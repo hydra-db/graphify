@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import http.client
 import json
@@ -77,6 +78,19 @@ def _code(response):
         return "unknown error"
 
 
+def _batches(records):
+    batch, size = [], 0
+    for record in records:
+        length = len(json.dumps(record))
+        if batch and (len(batch) == 250 or size + length > 512 * 1024):
+            yield batch
+            batch, size = [], 0
+        batch.append(record)
+        size += length
+    if batch:
+        yield batch
+
+
 def _id(*parts):
     raw = json.dumps(parts, separators=(",", ":"), sort_keys=True).encode()
     return int.from_bytes(hashlib.sha256(raw).digest()[:8], "big") >> 1
@@ -113,23 +127,34 @@ class HydraDB:
         self.source = Path(source) if source else None
         if self.source and (not self.source.is_absolute() or not self.source.is_dir()):
             raise ValueError("HYDRADB_SOURCE must be an absolute directory")
-        self._index_lock = threading.Lock()
+        self._lock = threading.Lock()
         self.indexing = None
 
     def index(self):
         if self.source is None:
             raise ValueError("Set HYDRADB_SOURCE to enable indexing")
-        if not self._index_lock.acquire(blocking=False):
-            raise RuntimeError("Indexing is already in progress")
-        try:
+        with self._only_writer():
             self._query(_COUNT, project=self.project)
+            return self._write(self._extract(), replace=True)
+
+    @contextlib.contextmanager
+    def _only_writer(self):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("Another index or publish is running")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _extract(self):
+        try:
             with tempfile.TemporaryDirectory() as work:
                 out = Path(work) / "graphify-out"
                 env = {"PATH": os.defpath, "HOME": work, "GRAPHIFY_OUT": str(out)}
                 if workers := os.getenv("GRAPHIFY_MAX_WORKERS"):
                     env["GRAPHIFY_MAX_WORKERS"] = workers
                 subprocess.run(
-                    [sys.executable, "-I", "-m", "graphify", "update", str(self.source)],
+                    [sys.executable, "-I", "-m", "graphify", "update", str(self.source.resolve())],
                     cwd=work,
                     env=env,
                     check=True,
@@ -138,14 +163,10 @@ class HydraDB:
                     stderr=subprocess.STDOUT,
                     text=True,
                 )
-                graph = json.loads((out / "graph.json").read_text(encoding="utf-8"))
+                return json.loads((out / "graph.json").read_text(encoding="utf-8"))
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             output = exc.output if isinstance(exc, subprocess.CalledProcessError) else str(exc)
             raise RuntimeError(f"Graphify extraction failed: {output.strip()[-500:]}") from exc
-        else:
-            return self.publish(graph, replace=True)
-        finally:
-            self._index_lock.release()
 
     def start_index(self):
         if self.indexing and self.indexing["state"] == "running":
@@ -193,12 +214,18 @@ class HydraDB:
         finally:
             conn.close()
 
-    def publish(self, graph, replace=False):
+    def publish(self, graph):
+        with self._only_writer():
+            return self._write(graph)
+
+    def _write(self, graph, replace=False):
         if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
             raise ValueError("Expected a graph with a nodes list")
         links = graph.get("links", graph.get("edges", []))
         if not isinstance(links, list):
             raise ValueError("Expected a links or edges list")
+        if replace and not graph["nodes"]:
+            raise ValueError("The new graph is empty; keeping the current one")
         run = uuid4().hex
         vertices = {}
         nodes = []
@@ -235,8 +262,8 @@ class HydraDB:
                 )
             )
         for statement, records in ((_NODES, nodes), (_LINKS, edges)):
-            for start in range(0, len(records), 250):
-                self._query(statement, rows=records[start : start + 250])
+            for rows in _batches(records):
+                self._query(statement, rows=rows)
         if replace:
             ids = list(vertices.values())
             for start in range(0, len(ids), 250):
