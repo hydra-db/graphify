@@ -625,6 +625,9 @@ def _run_cli() -> None:
         print("  global path              print path to the global graph file")
         print("  benchmark [graph.json]  measure token reduction vs naive full-corpus approach")
         print("  export callflow-html    emit Mermaid-based architecture/call-flow HTML")
+        print("  hydradb publish [file] upsert graphify-out/graph.json over HTTP Cypher")
+        print("  hydradb index          generate and publish from HYDRADB_SOURCE")
+        print("  hydradb serve          serve authenticated HydraDB MCP at /mcp")
         print("  hook install            install post-commit/post-checkout git hooks (all platforms)")
         print("  hook uninstall          remove git hooks")
         print("  hook status             check if git hooks are installed")
@@ -696,6 +699,11 @@ def _run_cli() -> None:
         return
 
     cmd = sys.argv[1]
+    if cmd == "hydradb":
+        from graphify.hydradb import main as hydradb_main
+
+        hydradb_main(sys.argv[2:])
+        return
 
     # Universal help guard: -h/--help/-? anywhere after the command shows help
     # and stops — prevents flags from silently triggering destructive subcommands

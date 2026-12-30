@@ -2109,6 +2109,7 @@ class _ApiKeyMiddleware:
 def _build_http_app(
     graph_path: str,
     *,
+    server=None,
     host: str = "127.0.0.1",
     port: int = 8080,
     api_key: str | None = None,
@@ -2146,7 +2147,8 @@ def _build_http_app(
     # mistaken for "auth on" — normalize it to None so the gate is unambiguous.
     api_key = (api_key or "").strip() or None
 
-    server = _build_server(graph_path)
+    if server is None:
+        server = _build_server(graph_path)
 
     # DNS-rebinding protection. When the operator binds a wildcard address they
     # are intentionally exposing the server, so accept any Host header; for a

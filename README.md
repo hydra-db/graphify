@@ -442,6 +442,9 @@ graphify-out/cost.json        # local only
 
 ## Using the graph directly
 
+To publish `graph.json` to HydraDB over HTTP Cypher and serve authenticated
+remote MCP tools, see [HydraDB: local, EC2 and Kubernetes](docs/hydradb.md).
+
 ```bash
 # query the graph from the terminal
 graphify query "show the auth flow"
