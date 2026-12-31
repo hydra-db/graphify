@@ -225,6 +225,7 @@ def test_indexer_continues_after_a_restart_and_repeats_what_is_due(git_host, reg
         "fresh": {"state": "done", "commit": "older", "finished_at": now.isoformat()},
         "flaky": {"state": "failed", "commit": head["flaky"], "finished_at": old, "attempts": 2},
         "too-big": {"state": "failed", "commit": head["too-big"], "finished_at": old, "attempts": 3},
+        "unreadable": {"state": "failed", "commit": "any", "finished_at": old, "attempts": 3},
         "fixed": {"state": "failed", "commit": "older", "finished_at": old, "attempts": 3},
         "moved": {"state": "done", "commit": "older", "finished_at": old},
         "published": None,
@@ -252,30 +253,42 @@ def test_indexer_does_not_repeat_an_index_that_finished_meanwhile(git_host, regi
 
 
 def test_indexer_queues_a_repo_once(git_host, registry, monkeypatch):
-    states, history = registry
+    _, history = registry
     git_host.commit("one", "")
     indexer = Indexer(git_host.prefix)
     track = HydraDB.track
-    monkeypatch.setattr(HydraDB, "track", Mock(side_effect=RuntimeError("HTTP 503")))
-    with pytest.raises(RuntimeError, match="503"):
-        indexer.add(["one"])
+    failures = [RuntimeError("HTTP 503")]
 
     def slow_track(self, **change):
         time.sleep(0.2)
+        if failures:
+            raise failures.pop()
         track(self, **change)
 
     monkeypatch.setattr(HydraDB, "track", slow_track)
     with ThreadPoolExecutor(3) as pool:
-        list(pool.map(indexer.add, [["one", "one"], ["one"], ["one"]]))
+        calls = [pool.submit(indexer.add, names) for names in (["one"], ["one", "one"], ["one"])]
+    assert [str(call.exception()) for call in calls if call.exception()] == ["HTTP 503"]
     assert history == ["one queued"]
     assert indexer._queue.qsize() == 1
+
+
+def test_indexer_continues_when_the_state_of_one_repo_cannot_be_read(registry, monkeypatch):
+    states, _ = registry
+    states |= {"one": {"state": "queued"}, "two": {"state": "queued"}}
+    status = Mock(side_effect=[RuntimeError("HTTP 503"), {"indexing": states["two"]}])
+    monkeypatch.setattr(HydraDB, "status", status)
+    indexer = Indexer("https://example.org/org/")
+    indexer.resume()
+    assert indexer._queue.get_nowait() == "two"
+    assert indexer._queue.empty()
 
 
 def test_indexer_removes_what_a_killed_server_left(git_host, registry, monkeypatch, tmp_path):
     states, _ = registry
     git_host.commit("one", "")
     scratch = tmp_path / "scratch"
-    monkeypatch.setattr("tempfile.tempdir", str(scratch))
+    monkeypatch.setenv("TMPDIR", str(scratch))
     left = scratch / f"graphify-index-{os.getpid()}"
     (left / "one" / ".git").mkdir(parents=True)
     indexer = Indexer(git_host.prefix)

@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +41,10 @@ class Indexer:
                 "GIT_URL_PREFIX must end with / and hold no credentials, like https://github.com/my-org/"
             )
         self.prefix = prefix
+        # A container restarts with the same process ID, so this also finds what a killed server
+        # left. Not tempfile.gettempdir(): it picks another directory when this one is full.
+        root = os.getenv("TMPDIR") or "/tmp"
+        self._scratch = os.path.join(root, f"graphify-index-{os.getpid()}")
         self._queue = queue.Queue()
         self._pending = set()
         self._lock = threading.Lock()
@@ -66,7 +69,10 @@ class Indexer:
             repo, indexing = row["repo"], row["indexing"]
             if indexing and self._due(repo, indexing):
                 # An index may have finished since the list was read.
-                self._enqueue(repo, lambda repo, seen=indexing: _indexing(HydraDB(repo)) == seen)
+                try:
+                    self._enqueue(repo, lambda repo: _indexing(HydraDB(repo)) == indexing)
+                except RuntimeError as exc:
+                    print(f"Cannot queue {repo}: {exc}", file=sys.stderr, flush=True)
 
     def _due(self, repo, indexing):
         if indexing["state"] in ("queued", "running"):
@@ -78,7 +84,8 @@ class Indexer:
         try:
             return self._head(repo) != indexing.get("commit")
         except RuntimeError:
-            return True  # Queued too, so that graph_status shows why it cannot be read.
+            # A repo that became unreadable is queued too, so that graph_status shows why.
+            return indexing["state"] == "done"
 
     def _resume_hourly(self):
         while True:
@@ -93,34 +100,22 @@ class Indexer:
         return True
 
     def _enqueue(self, repo, prepare):
-        """Reserves the repo before `prepare` waits for the database, so it is never queued twice."""
+        # The lock covers the database call, so that concurrent calls cannot queue a repo twice.
         with self._lock:
-            if repo in self._pending:
-                return
-            self._pending.add(repo)
-        ready = False
-        try:
-            ready = prepare(repo)
-        finally:
-            if ready:
+            if repo not in self._pending and prepare(repo):
+                self._pending.add(repo)
                 self._queue.put(repo)
-            else:
-                self._release(repo)
-
-    def _release(self, repo):
-        with self._lock:
-            self._pending.discard(repo)
 
     def _index_queued(self):
         while True:
             repo = self._queue.get()
             self._index(repo)
-            self._release(repo)
+            with self._lock:
+                self._pending.discard(repo)
 
     def _index(self, repo):
         started = _now().isoformat(timespec="seconds")
-        # A container restarts with the same process ID, so this also finds what a killed server left.
-        work = os.path.join(tempfile.gettempdir(), f"graphify-index-{os.getpid()}")
+        work = self._scratch
         attempts = 1
         try:
             db = HydraDB(repo)
@@ -167,7 +162,7 @@ class Indexer:
     def _git(self, *args):
         env = {
             "PATH": os.getenv("PATH", os.defpath),
-            "HOME": tempfile.gettempdir(),
+            "HOME": self._scratch,
             "GIT_TERMINAL_PROMPT": "0",
         }
         if token := os.getenv("GIT_TOKEN"):
