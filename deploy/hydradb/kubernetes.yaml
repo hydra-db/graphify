@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: graphify-hydradb
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: graphify-hydradb
+  template:
+    metadata:
+      labels:
+        app: graphify-hydradb
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mcp
+          image: graphify-hydradb:local
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: graphify-hydradb
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            tcpSocket:
+              port: http
+          livenessProbe:
+            tcpSocket:
+              port: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: graphify-hydradb
+spec:
+  selector:
+    app: graphify-hydradb
+  ports:
+    - port: 8080
+      targetPort: http

@@ -1,0 +1,17 @@
+services:
+  graphify:
+    build:
+      context: ../..
+      dockerfile: deploy/hydradb/Dockerfile
+    image: graphify-hydradb:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      GRAPHIFY_PROJECT: ${GRAPHIFY_PROJECT:?required}
+      MCP_TOKEN: ${MCP_TOKEN:?required}
+      HYDRADB_URL: ${HYDRADB_URL:?required}
+      HYDRADB_TOKEN: ${HYDRADB_TOKEN:?required}
+      HYDRADB_GRAPH: ${HYDRADB_GRAPH:-default}
+      HYDRADB_NAMESPACE: ${HYDRADB_NAMESPACE:-default}
+      HYDRADB_CELL: ${HYDRADB_CELL:-cell-0}
