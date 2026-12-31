@@ -94,6 +94,20 @@ def test_batches_and_validation(configured, monkeypatch):
         HydraDB()
 
 
+def test_repeats_a_write_the_database_could_not_answer(configured, monkeypatch):
+    monkeypatch.setattr("graphify.hydradb.time.sleep", Mock())
+    db = HydraDB()
+    failures = [RuntimeError("HydraDB query failed (HTTP 503): x"), RuntimeError("unavailable")]
+    db._query = Mock(side_effect=[*failures, *[[{"nodes": 0}]] * 20])
+    db.publish(GRAPH)
+    first, *again = _written(db._query)
+    assert again == [first, first]
+    db._query = Mock(side_effect=RuntimeError("HydraDB query failed (HTTP 403): forbidden"))
+    with pytest.raises(RuntimeError, match="403"):
+        db.publish(GRAPH)
+    db._query.assert_called_once()
+
+
 def test_cli_index(configured, monkeypatch, tmp_path, capsys):
     query = Mock(return_value=[{"removed": 0, "nodes": 0, "indexing": None}])
     monkeypatch.setattr(HydraDB, "_query", query)

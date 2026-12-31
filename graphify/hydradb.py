@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -217,6 +218,17 @@ class HydraDB:
         finally:
             conn.close()
 
+    def _query_with_retries(self, query, **parameters):
+        """For the writes of an index, which can take an hour. All of them can safely run twice."""
+        for seconds in (1, 10, 60):
+            try:
+                return self._query(query, **parameters)
+            except RuntimeError as exc:
+                if "(HTTP 4" in str(exc):
+                    raise
+                time.sleep(seconds)
+        return self._query(query, **parameters)
+
     def publish(self, graph):
         writer = _WRITERS[self.repo]
         if not writer.acquire(blocking=False):
@@ -271,13 +283,13 @@ class HydraDB:
             )
         for statement, records in ((_NODES, nodes), (_LINKS, edges)):
             for rows in _batches(records):
-                self._query(statement, rows=rows)
+                self._query_with_retries(statement, rows=rows)
         if replace:
             ids = list(vertices.values())
             for start in range(0, len(ids), 250):
-                self._query(_STALE_LINKS, ids=ids[start : start + 250], run=run)
+                self._query_with_retries(_STALE_LINKS, ids=ids[start : start + 250], run=run)
             for part in self._parts():
-                while self._query(_STALE_NODES, part=part, run=run)[0]["removed"]:
+                while self._query_with_retries(_STALE_NODES, part=part, run=run)[0]["removed"]:
                     pass
         stored = sum(self._query(_COUNT, part=part)[0]["nodes"] for part in self._parts())
         self._save(_SET_NODES, nodes=stored)
