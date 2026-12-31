@@ -27,13 +27,18 @@ leave the machine before uploading; complete node and link records are sent.
 
 `HYDRADB_URL` is the base URL, not the query endpoint. Optional overrides:
 `HYDRADB_GRAPH=default`, `HYDRADB_NAMESPACE=default`, `HYDRADB_CELL=cell-0`.
+`{repo}` in `HYDRADB_NAMESPACE` stands for the repo name in base64url, which gives
+each repo its own namespace. The list of repos is then in the namespace of the name
+`repos`. `GRAPHIFY_PROJECT` is the repo name for the CLI; names are lowercased.
 Requests POST parameterized Cypher to `/v1/graphs/<graph>/query` with a bearer
 token, `X-Graph-Namespace` and a JSON body containing `cell_id`, `query` and
 `parameters`. Use HTTPS outside a trusted local network.
 
-Nodes are `:GraphifyNode` with `project`, `node_id`, `name`, `source_file` and
-`data` (JSON). Directed `:GRAPHIFY` relationships store `relation` and `data`.
-Numeric IDs use 63 bits of SHA-256 over the project and node ID, or project,
+Nodes are `:GraphifyNode` with `part`, `node_id`, `name`, `source_file` and
+`data` (JSON). `part` is the repo name and a number from 0 to 7: a search reads one
+part per query, because the database stops a query at 100,000 rows. One
+`:GraphifyProject` node per repo has its node count and the state of its index. Directed `:GRAPHIFY` relationships store `relation` and `data`.
+Numeric IDs use 63 bits of SHA-256 over the repo and node ID, or repo,
 source, target, relation and optional multigraph key. Node IDs are normalized to
 strings. `links` and `edges` are accepted; graph-level metadata, hyperedges and
 reports are not imported. All endpoints must be present in the submitted nodes.
@@ -41,8 +46,8 @@ reports are not imported. All endpoints must be present in the submitted nodes.
 Publishing performs upserts, **not snapshot replacement**. Batches of 250
 records commit independently, nodes first. Retry the same file after a failure;
 unchanged IDs merge. Counts report submitted records. Removed nodes and edges
-remain; [source indexing](#optional-source-indexing) removes them. Use a dedicated
-database graph for isolation: project names scope IDs and reads, not permissions.
+remain; [indexing](#index-repos) removes them. Repo names scope IDs and reads, not
+permissions.
 
 ## Streamable HTTP MCP
 
@@ -57,16 +62,16 @@ graphify hydradb serve --host 127.0.0.1 --port 8080
 Configure the client's Streamable HTTP URL as `http://127.0.0.1:8080/mcp`
 and set `Authorization: Bearer <MCP_TOKEN>` using its secret store. Missing
 or blank server tokens prevent startup. All authorized callers can read and
-write this project. No arbitrary Cypher, filesystem paths, or database credentials
+write every repo. No arbitrary Cypher, filesystem paths, or database credentials
 are accepted as tool arguments.
 
 | Tool | Example arguments |
 | --- | --- |
-| `publish_graph` | `{"graph":{"nodes":[{"id":"a","label":"Alpha"},{"id":"b","label":"Beta"}],"links":[{"source":"a","target":"b","relation":"calls"}]}}` |
-| `graph_index` | `{}` — start rebuilding the project from the configured source (opt-in only) |
-| `graph_status` | `{}` — node count and the state of the last `graph_index` |
-| `search_nodes` | `{"term":"alpha","limit":10}` — case-insensitive substring of label or ID |
-| `neighbors` | `{"node_id":"a"}` — up to `limit` edges in each direction, with both nodes |
+| `graph_index` | `{"repos":["api","web"]}`: add or rebuild up to 50 repos ([opt-in](#index-repos)) |
+| `graph_status` | `{}`: every repo with its node count and the state of its last index |
+| `search_nodes` | `{"repo":"api","term":"alpha","limit":10}`: case-insensitive substring of label or ID |
+| `neighbors` | `{"repo":"api","node_id":"a"}`: up to `limit` edges in each direction, with both nodes |
+| `publish_graph` | `{"repo":"api","graph":{"nodes":[{"id":"a","label":"Alpha"},{"id":"b","label":"Beta"}],"links":[{"source":"a","target":"b","relation":"calls"}]}}` |
 
 Reads default to 20 results, maximum 100. A tool call is limited to 4 MiB; use the
 CLI to publish a larger file. To verify the database and MCP together against a disposable node,
@@ -80,39 +85,40 @@ effective engine in the admin `/metrics` response before testing. The public
 v0.6.0 image defaults to another engine; its DataFusion mode lacks the required
 batch mutation support.
 
-## Optional source indexing
+## Index repos
 
-Set `HYDRADB_SOURCE` to an **absolute trusted checkout directory** before
-starting the service to enable `graph_index`. The tool takes no arguments.
-Leave it unset to disable server-side generation. To perform the same operation
-locally without MCP:
+Set `GIT_URL_PREFIX` before starting the service to enable `graph_index`. It takes
+names of repos under that prefix and nothing else, so clients cannot choose another
+host or a server path. Private repos also need `GIT_TOKEN`, a token that can read
+their contents.
 
 ```sh
-export HYDRADB_SOURCE=/absolute/path/to/example-repo
-graphify hydradb index
+export GIT_URL_PREFIX=https://github.com/my-org/
+export GIT_TOKEN=...
+graphify hydradb serve
 ```
 
-Both run a fresh `graphify update` (AST-only, no LLM) using an isolated Python
-process, temporary output and a 30-minute extraction timeout, then publish the
-generated graph and remove the project's nodes and edges that are no longer in it.
-No database or MCP tokens are passed to the extractor.
+`graph_index` returns immediately. The server clones the default branch of one repo
+after the other into its temporary directory, runs `graphify update` on it (AST-only,
+no LLM) in an isolated Python process without any token, publishes the graph and
+removes the nodes and edges that are no longer in it. `graph_status` reports `queued`,
+`running`, `done` or `failed` with the error. Once a day the server rebuilds the repos
+whose default branch moved. The list is in the database, so a restarted server
+continues where it stopped. Run one replica.
 
-The project is updated in place, so reads during an index can mix old and new
-nodes. An index that is interrupted stays mixed until the next one finishes. Only
-one index or publish runs per server process.
+A repo is updated in place, so reads during its index can mix old and new nodes. An
+index that is interrupted stays mixed until the next one finishes.
 
-`graph_index` returns immediately and works in the background; `graph_status`
-reports `running`, `done` or `failed` with the error. That state lives in memory,
-so run one replica. The process needs temporary disk space. Extraction starts one
-worker per host CPU, which a container memory limit may not fit: set
-`GRAPHIFY_MAX_WORKERS` there.
+Extraction starts one worker per host CPU, which a container memory limit may not fit:
+set `GRAPHIFY_MAX_WORKERS` there. The temporary directory has to hold the largest
+checkout. Any authorized client can index and read every repo that `GIT_TOKEN` can
+read under the prefix.
 
-Use a read-only mount visible to UID 10001 and grant access only to trusted
-clients: each can trigger a full scan and see the published graph. For Kubernetes
-provision a `graphify-source` PVC containing the checkout and use
-`kubectl apply -k deploy/hydradb` instead of applying the base YAML below.
-This mounts it read-only at `/source` and enables `graph_index`.
-The service never fetches or updates the checkout.
+To index one local checkout without the service:
+
+```sh
+GRAPHIFY_PROJECT=example-repo graphify hydradb index /path/to/example-repo
+```
 
 ## Docker on Linux (local or EC2)
 
@@ -122,7 +128,7 @@ a loopback-only Docker quickstart on Linux is host networking:
 ```sh
 docker build -t graphify-hydradb:local -f deploy/hydradb/Dockerfile .
 docker run --rm --network host \
-  -e HYDRADB_URL -e HYDRADB_TOKEN -e GRAPHIFY_PROJECT -e MCP_TOKEN \
+  -e HYDRADB_URL -e HYDRADB_TOKEN -e MCP_TOKEN -e GIT_URL_PREFIX -e GIT_TOKEN \
   graphify-hydradb:local serve --host 127.0.0.1
 ```
 
@@ -132,14 +138,6 @@ Alternatively, with a database URL **reachable from the container** (not
 ```sh
 docker compose -f deploy/hydradb/compose.yaml up --build -d
 docker compose -f deploy/hydradb/compose.yaml logs graphify
-```
-
-For optional indexing, use this instead with `HYDRADB_SOURCE` set to the
-absolute host checkout. The override mounts it read-only at `/source`.
-
-```sh
-docker compose -f deploy/hydradb/compose.yaml \
-  -f deploy/hydradb/compose.index.yaml up --build -d
 ```
 
 On EC2 use a private database endpoint. Inject the environment from a secret
@@ -154,7 +152,8 @@ Push the image to your registry and replace `graphify-hydradb:local` in
 `deploy/hydradb/kubernetes.yaml` with its immutable image reference.
 Provision a Secret named `graphify-hydradb` in the target namespace using a
 secret manager or a protected, untracked `KEY=value` file containing
-`HYDRADB_URL`, `HYDRADB_TOKEN`, `GRAPHIFY_PROJECT`, `MCP_TOKEN` and any overrides.
+`HYDRADB_URL`, `HYDRADB_TOKEN`, `MCP_TOKEN` and any overrides, `GIT_URL_PREFIX` and
+`GIT_TOKEN` included.
 
 ```sh
 kubectl create secret generic graphify-hydradb --from-env-file=/secure/graphify.env
