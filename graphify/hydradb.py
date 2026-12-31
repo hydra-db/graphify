@@ -138,10 +138,10 @@ class HydraDB:
         self.repo = (repo or _required("GRAPHIFY_PROJECT")).lower()
         self.vertex = _id("graphify", self.repo)
 
-    def index(self, source):
+    def index(self, source, scratch=None):
         with _WRITERS[self.repo]:
             self.status()
-            return self._write(self._extract(source), replace=True)
+            return self._write(self._extract(source, scratch), replace=True)
 
     def _parts(self):
         return [f"{self.repo}:{part}" for part in range(_PARTS)]
@@ -167,9 +167,9 @@ class HydraDB:
         row = dict(vertex=self.vertex, repo=self.repo, **values)
         self._query(query, namespace=_namespace("repos"), rows=[row])
 
-    def _extract(self, source):
+    def _extract(self, source, scratch):
         try:
-            with tempfile.TemporaryDirectory() as work:
+            with tempfile.TemporaryDirectory(dir=scratch) as work:
                 out = Path(work) / "graphify-out"
                 env = {"PATH": os.defpath, "HOME": work, "GRAPHIFY_OUT": str(out)}
                 if workers := os.getenv("GRAPHIFY_MAX_WORKERS"):

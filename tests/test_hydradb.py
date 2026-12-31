@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 from uuid import uuid4
@@ -129,7 +130,7 @@ def test_index_keeps_the_graph_from_other_writers_and_empty_results(
     db = HydraDB()
     db._query = Mock(return_value=[])
 
-    def publish_meanwhile(source):
+    def publish_meanwhile(source, scratch):
         with pytest.raises(RuntimeError, match="Another index or publish of this repo is running"):
             HydraDB("example").publish(GRAPH)
         return {"nodes": []}
@@ -211,24 +212,78 @@ def test_indexer_runs_one_repo_at_a_time(git_host, registry):
     assert states["one"]["error"] == "stop here"
 
 
-def test_indexer_continues_after_a_restart(git_host, registry):
+def test_indexer_continues_after_a_restart_and_repeats_what_is_due(git_host, registry):
     states, history = registry
     now = datetime.now(timezone.utc)
     old = (now - timedelta(days=1, seconds=1)).isoformat()
-    commits = {name: git_host.commit(name, "") for name in ("cut", "fatal", "same", "moved", "fresh")}
+    names = ("cut", "fatal", "same", "fresh", "flaky", "too-big", "fixed", "moved")
+    head = {name: git_host.commit(name, "") for name in names}
     states |= {
         "cut": {"state": "running", "attempts": 1},
         "fatal": {"state": "running", "attempts": 2},
-        "same": {"state": "done", "commit": commits["same"], "finished_at": old},
-        "moved": {"state": "done", "commit": "older", "finished_at": old},
+        "same": {"state": "done", "commit": head["same"], "finished_at": old, "attempts": 2},
         "fresh": {"state": "done", "commit": "older", "finished_at": now.isoformat()},
+        "flaky": {"state": "failed", "commit": head["flaky"], "finished_at": old, "attempts": 2},
+        "too-big": {"state": "failed", "commit": head["too-big"], "finished_at": old, "attempts": 3},
+        "fixed": {"state": "failed", "commit": "older", "finished_at": old, "attempts": 3},
+        "moved": {"state": "done", "commit": "older", "finished_at": old},
         "published": None,
     }
     Indexer(git_host.prefix).start()
     _wait_for(states, "moved", "failed")
-    assert history == ["cut running", "cut failed", "fatal failed", "moved running", "moved failed"]
-    assert "more memory" in states["fatal"]["error"]
-    assert states["moved"]["commit"] == "older"
+    assert history == ["cut running", "cut failed", "fatal failed"] + [
+        f"{name} {state}" for name in ("flaky", "fixed", "moved") for state in ("running", "failed")
+    ]
+    assert states["fatal"]["attempts"] == 3 and "more memory" in states["fatal"]["error"]
+    assert (states["fixed"]["attempts"], states["fixed"]["commit"]) == (1, head["fixed"])
+
+
+def test_indexer_does_not_repeat_an_index_that_finished_meanwhile(git_host, registry, monkeypatch):
+    states, history = registry
+    git_host.commit("one", "")
+    states["one"] = {"state": "done", "finished_at": datetime.now(timezone.utc).isoformat()}
+    stale = [{"repo": "one", "nodes": 1, "indexing": {"state": "running", "attempts": 1}}]
+    monkeypatch.setattr(HydraDB, "repos", lambda self: stale)
+    indexer = Indexer(git_host.prefix)
+    indexer.resume()
+    assert indexer._queue.empty()
+    indexer.add(["one"])
+    assert history == ["one queued"]
+
+
+def test_indexer_queues_a_repo_once(git_host, registry, monkeypatch):
+    states, history = registry
+    git_host.commit("one", "")
+    indexer = Indexer(git_host.prefix)
+    track = HydraDB.track
+    monkeypatch.setattr(HydraDB, "track", Mock(side_effect=RuntimeError("HTTP 503")))
+    with pytest.raises(RuntimeError, match="503"):
+        indexer.add(["one"])
+
+    def slow_track(self, **change):
+        time.sleep(0.2)
+        track(self, **change)
+
+    monkeypatch.setattr(HydraDB, "track", slow_track)
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(indexer.add, [["one", "one"], ["one"], ["one"]]))
+    assert history == ["one queued"]
+    assert indexer._queue.qsize() == 1
+
+
+def test_indexer_removes_what_a_killed_server_left(git_host, registry, monkeypatch, tmp_path):
+    states, _ = registry
+    git_host.commit("one", "")
+    scratch = tmp_path / "scratch"
+    monkeypatch.setattr("tempfile.tempdir", str(scratch))
+    left = scratch / f"graphify-index-{os.getpid()}"
+    (left / "one" / ".git").mkdir(parents=True)
+    indexer = Indexer(git_host.prefix)
+    indexer.start()
+    indexer.add(["one"])
+    _wait_for(states, "one", "failed")
+    assert states["one"]["error"] == "stop here"
+    assert not left.exists()
 
 
 def test_indexer_rejects_unsafe_prefixes():

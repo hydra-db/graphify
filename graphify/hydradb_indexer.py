@@ -4,6 +4,7 @@ import base64
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,10 +18,15 @@ from graphify.hydradb import HydraDB
 
 _NAME = re.compile(r"(?!\.{1,2}$)[\w.-]{1,100}", re.ASCII)
 _HOUR = 3600
+_ATTEMPTS = 2
 
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _indexing(db):
+    return (db.status() or {}).get("indexing")
 
 
 class Indexer:
@@ -53,24 +59,26 @@ class Indexer:
         with ThreadPoolExecutor(8) as pool:
             list(pool.map(self._head, repos))
         for repo in repos:
-            if repo not in self._pending:
-                HydraDB(repo).track(state="queued", attempts=0, error=None)
-                self._enqueue(repo)
+            self._enqueue(repo, self._mark_queued)
 
     def resume(self):
         for row in HydraDB("repos").repos():
-            indexing = row["indexing"]
-            if not indexing:
-                continue
-            if indexing["state"] in ("done", "failed"):
-                if _now() - datetime.fromisoformat(indexing["finished_at"]) < timedelta(days=1):
-                    continue
-                try:
-                    if self._head(row["repo"]) == indexing.get("commit"):
-                        continue
-                except RuntimeError:
-                    pass  # Queued too, so that graph_status shows why it cannot be read.
-            self._enqueue(row["repo"])
+            repo, indexing = row["repo"], row["indexing"]
+            if indexing and self._due(repo, indexing):
+                # An index may have finished since the list was read.
+                self._enqueue(repo, lambda repo, seen=indexing: _indexing(HydraDB(repo)) == seen)
+
+    def _due(self, repo, indexing):
+        if indexing["state"] in ("queued", "running"):
+            return True
+        if _now() - datetime.fromisoformat(indexing["finished_at"]) < timedelta(days=1):
+            return False
+        if indexing["state"] == "failed" and indexing.get("attempts", 0) <= _ATTEMPTS:
+            return True
+        try:
+            return self._head(repo) != indexing.get("commit")
+        except RuntimeError:
+            return True  # Queued too, so that graph_status shows why it cannot be read.
 
     def _resume_hourly(self):
         while True:
@@ -80,45 +88,73 @@ class Indexer:
                 print(f"Cannot read the list of repos: {exc}", file=sys.stderr, flush=True)
             time.sleep(_HOUR)
 
-    def _enqueue(self, repo):
+    def _mark_queued(self, repo):
+        HydraDB(repo).track(state="queued", error=None)
+        return True
+
+    def _enqueue(self, repo, prepare):
+        """Reserves the repo before `prepare` waits for the database, so it is never queued twice."""
         with self._lock:
-            if repo not in self._pending:
-                self._pending.add(repo)
+            if repo in self._pending:
+                return
+            self._pending.add(repo)
+        ready = False
+        try:
+            ready = prepare(repo)
+        finally:
+            if ready:
                 self._queue.put(repo)
+            else:
+                self._release(repo)
+
+    def _release(self, repo):
+        with self._lock:
+            self._pending.discard(repo)
 
     def _index_queued(self):
         while True:
             repo = self._queue.get()
             self._index(repo)
-            with self._lock:
-                self._pending.discard(repo)
+            self._release(repo)
 
     def _index(self, repo):
         started = _now().isoformat(timespec="seconds")
+        # A container restarts with the same process ID, so this also finds what a killed server left.
+        work = os.path.join(tempfile.gettempdir(), f"graphify-index-{os.getpid()}")
+        attempts = 1
         try:
             db = HydraDB(repo)
-            attempts = ((db.status() or {}).get("indexing") or {}).get("attempts", 0) + 1
+            last = _indexing(db) or {}
+            if last.get("state") == "running":
+                attempts += last.get("attempts", 0)
             # Running out of memory kills the server too. Without a limit it would restart
             # into the same index forever.
-            if attempts > 2:
+            if attempts > _ATTEMPTS:
                 raise RuntimeError(
                     "The server stopped twice during this index. It may need more memory"
                 )
             db.track(
-                state="running", started_at=started, finished_at=None, error=None, attempts=attempts
+                state="running",
+                commit=self._head(repo),
+                started_at=started,
+                finished_at=None,
+                error=None,
+                attempts=attempts,
             )
-            with tempfile.TemporaryDirectory() as work:
-                source = os.path.join(work, repo)
-                self._git("clone", "--quiet", "--depth=1", self.prefix + repo, source)
-                commit = self._git("-C", source, "rev-parse", "HEAD")
-                db.index(source)
+            shutil.rmtree(work, ignore_errors=True)
+            os.mkdir(work, 0o700)
+            source = os.path.join(work, repo)
+            self._git("clone", "--quiet", "--depth=1", self.prefix + repo, source)
+            commit = self._git("-C", source, "rev-parse", "HEAD")
+            db.index(source, work)
             outcome = {"state": "done", "commit": commit}
         except Exception as exc:
             print(f"Index of {repo} failed: {exc}", file=sys.stderr, flush=True)
-            outcome = {"state": "failed", "error": str(exc)}
+            outcome = {"state": "failed", "error": str(exc), "attempts": attempts}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
         try:
-            finished = _now().isoformat(timespec="seconds")
-            HydraDB(repo).track(**outcome, finished_at=finished, attempts=0)
+            HydraDB(repo).track(**outcome, finished_at=_now().isoformat(timespec="seconds"))
         except Exception as exc:
             print(f"Cannot save the state of {repo}: {exc}", file=sys.stderr, flush=True)
 
