@@ -103,11 +103,14 @@ after the other into its temporary directory, runs `graphify update` on it (AST-
 no LLM) in an isolated Python process without any token, publishes the graph and
 removes the nodes and edges that are no longer in it. `graph_status` reports `queued`,
 `running`, `done` or `failed` with the error. Once a day the server rebuilds the repos
-whose default branch moved. The list is in the database, so a restarted server
-continues where it stopped. Run one replica.
+whose default branch moved and retries the failed ones. The list is in the database, so
+a restarted server continues where it stopped. A repo that stops the server twice, most
+likely because it needs more memory, is not tried again until its default branch moves
+or a client calls `graph_index`. Run one replica.
 
 A repo is updated in place, so reads during its index can mix old and new nodes. An
-index that is interrupted stays mixed until the next one finishes.
+index that is interrupted stays mixed until the next one finishes. Nodes that were
+published before they had a `part` are not searchable: use a new namespace and index again.
 
 Extraction starts one worker per host CPU, which a container memory limit may not fit:
 set `GRAPHIFY_MAX_WORKERS` there. The temporary directory has to hold the largest
